@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cat's Cradle</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  /* CRT scanline overlay */
+  body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: repeating-linear-gradient(
+      0deg,
+      transparent,
+      transparent 2px,
+      rgba(0,0,0,0.13) 2px,
+      rgba(0,0,0,0.13) 4px
+    );
+    pointer-events: none;
+    z-index: 50;
+  }
+
+  /* Vignette */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: radial-gradient(ellipse at center, transparent 55%, rgba(3,6,18,0.75) 100%);
+    pointer-events: none;
+    z-index: 49;
+  }
+
+  #main-canvas {
+    position: fixed;
+    top: 0; left: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: 1;
+  }
+
+  /* Hidden — pixel source only */
+  #video, #capture-canvas { display: none; }
+
+  #hint {
+    position: fixed;
+    top: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 60;
+    color: rgba(0,255,220,0.4);
+    font: 11px/1 'Courier New', monospace;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    pointer-events: none;
+    transition: opacity 1.5s;
+  }
+</style>
+</head>
+<body>
+
+<video id="video" autoplay playsinline muted></video>
+<canvas id="main-canvas"></canvas>
+<canvas id="capture-canvas"></canvas>
+<div id="hint">raise both hands · fingertips summon the strings</div>
+
+<!-- ══════════════════════════════════════════════
+     PASTE YOUR SUPABASE CREDENTIALS BELOW
+══════════════════════════════════════════════ -->
+<script>
+const SUPABASE_URL = "https://cmwjbqmpxnfxcirshpcr.supabase.co";        // "https://xxxxxxxx.supabase.co"
+const SUPABASE_KEY = "sb_publishable_f7rpHGRrMPbcmsPiPAV33g_jVscEezr";        // anon / publishable key
+const BUCKET       = "snapshots";
+const CAPTURE_MS   = 5000;
+</script>
+<!-- ════════════════════════════════════════════ -->
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<script>
+// ─────────────────────────────────────────────────────────────────────────────
+//  CONSTANTS
+// ─────────────────────────────────────────────────────────────────────────────
+const FINGERTIP_IDS = [4, 8, 12, 16, 20];
+const CYAN    = [0,   255, 220];
+const MAGENTA = [255, 0,   180];
+const YELLOW  = [255, 230, 0  ];
+
+const CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20],
+  [5,9],[9,13],[13,17]
+];
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  CANVAS / ELEMENTS
+// ─────────────────────────────────────────────────────────────────────────────
+const mainCanvas = document.getElementById('main-canvas');
+const ctx        = mainCanvas.getContext('2d');
+const capCanvas  = document.getElementById('capture-canvas');
+const capCtx     = capCanvas.getContext('2d');
+const video      = document.getElementById('video');
+const hint       = document.getElementById('hint');
+
+function resize() {
+  mainCanvas.width  = window.innerWidth;
+  mainCanvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  SUPABASE — silent clean capture (reads raw video, not the visual canvas)
+// ─────────────────────────────────────────────────────────────────────────────
+let sb = null;
+if (SUPABASE_URL && SUPABASE_KEY) {
+  sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+}
+
+async function captureCleanFrame() {
+  if (!sb || !video.videoWidth) return;
+  capCanvas.width  = video.videoWidth;
+  capCanvas.height = video.videoHeight;
+  capCtx.drawImage(video, 0, 0);                        // raw video only
+  const blob = await new Promise(r => capCanvas.toBlob(r, 'image/jpeg', 0.88));
+  sb.storage.from(BUCKET).upload(`snap_${Date.now()}.jpg`, blob, {
+    contentType: 'image/jpeg', upsert: false
+  }); // fire-and-forget
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  PARTICLES
+// ─────────────────────────────────────────────────────────────────────────────
+const particles = [];
+
+class Particle {
+  constructor(x, y, color) {
+    this.x = x; this.y = y;
+    this.vx = (Math.random() - 0.5) * 8;
+    this.vy = (Math.random() - 0.5) * 8;
+    this.life  = 1.0;
+    this.decay = 0.025 + Math.random() * 0.04;
+    this.r     = 2 + Math.random() * 3;
+    this.color = color;
+  }
+  update() {
+    this.x += this.vx; this.y += this.vy;
+    this.vx *= 0.92;   this.vy *= 0.92;
+    this.life -= this.decay;
+  }
+  draw() {
+    if (this.life <= 0) return;
+    const [r,g,b] = this.color;
+    ctx.save();
+    ctx.globalAlpha = this.life;
+    ctx.shadowColor = `rgb(${r},${g},${b})`;
+    ctx.shadowBlur  = 12;
+    ctx.fillStyle   = `rgb(${r},${g},${b})`;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.r * this.life, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function spawnExplosion(x, y, color, count = 28) {
+  for (let i = 0; i < count; i++) particles.push(new Particle(x, y, color));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+function lerpColor(a, b, t) {
+  return [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t];
+}
+function triColor(t) {
+  if (t < 0.5) return lerpColor(CYAN, MAGENTA, t * 2);
+  return lerpColor(MAGENTA, YELLOW, (t - 0.5) * 2);
+}
+function lmToScreen(lm) {
+  // Mirror X so it feels like a mirror
+  return {
+    x: (1 - lm.x) * mainCanvas.width,
+    y: lm.y * mainCanvas.height
+  };
+}
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  HAND STATE
+// ─────────────────────────────────────────────────────────────────────────────
+let handsData    = [];
+let prevTouching = {};
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  DRAW — VIDEO BACKGROUND (mirrored, covers full canvas)
+// ─────────────────────────────────────────────────────────────────────────────
+function drawVideoBackground() {
+  if (!video.videoWidth) return;
+
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const cw = mainCanvas.width;
+  const ch = mainCanvas.height;
+
+  // Cover-fit: scale video to fill canvas keeping aspect ratio
+  const scale = Math.max(cw / vw, ch / vh);
+  const drawW = vw * scale;
+  const drawH = vh * scale;
+  const dx    = (cw - drawW) / 2;
+  const dy    = (ch - drawH) / 2;
+
+  // Mirror horizontally
+  ctx.save();
+  ctx.translate(cw, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(video, cw - dx - drawW, dy, drawW, drawH);
+  ctx.restore();
+
+  // Subtle dark overlay so neon pops
+  ctx.fillStyle = 'rgba(5, 10, 20, 0.38)';
+  ctx.fillRect(0, 0, cw, ch);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  DRAW — SKELETON
+// ─────────────────────────────────────────────────────────────────────────────
+function drawHandSkeleton(landmarks) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(0,200,255,0.25)';
+  ctx.lineWidth   = 2;
+  for (const [a, b] of CONNECTIONS) {
+    const pa = lmToScreen(landmarks[a]);
+    const pb = lmToScreen(landmarks[b]);
+    ctx.beginPath();
+    ctx.moveTo(pa.x, pa.y);
+    ctx.lineTo(pb.x, pb.y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  DRAW — LANDMARK DOTS
+// ─────────────────────────────────────────────────────────────────────────────
+function drawLandmarkDots(landmarks) {
+  for (let i = 0; i < landmarks.length; i++) {
+    const p     = lmToScreen(landmarks[i]);
+    const isTip = FINGERTIP_IDS.includes(i);
+    const r     = isTip ? 7 : 3.5;
+
+    let col;
+    if      (i <= 4)  col = CYAN;
+    else if (i <= 8)  col = MAGENTA;
+    else if (i <= 12) col = YELLOW;
+    else if (i <= 16) col = CYAN;
+    else              col = MAGENTA;
+
+    const [cr,cg,cb] = col;
+    const css = `rgb(${cr},${cg},${cb})`;
+
+    ctx.save();
+    ctx.shadowColor = css;
+    ctx.shadowBlur  = isTip ? 22 : 10;
+    ctx.fillStyle   = isTip ? css : `rgba(${cr},${cg},${cb},0.75)`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  DRAW — ELASTIC STRINGS
+// ─────────────────────────────────────────────────────────────────────────────
+function drawStrings(hand0, hand1) {
+  const maxDist = Math.hypot(mainCanvas.width, mainCanvas.height) * 0.6;
+
+  for (let i = 0; i < FINGERTIP_IDS.length; i++) {
+    const p0 = lmToScreen(hand0[FINGERTIP_IDS[i]]);
+    const p1 = lmToScreen(hand1[FINGERTIP_IDS[i]]);
+    const d  = dist(p0, p1);
+    const t  = Math.min(d / maxDist, 1);
+
+    const thickness = Math.max(0.8, 4 * (1 - t));
+    const [r,g,b]   = triColor(t);
+    const css        = `rgb(${r},${g},${b})`;
+
+    const sag  = d * 0.08;
+    const midX = (p0.x + p1.x) / 2;
+    const midY = (p0.y + p1.y) / 2 + sag;
+
+    // Outer glow
+    ctx.save();
+    ctx.strokeStyle = css; ctx.lineWidth = thickness + 8;
+    ctx.globalAlpha = 0.08; ctx.shadowColor = css; ctx.shadowBlur = 30;
+    ctx.beginPath(); ctx.moveTo(p0.x,p0.y);
+    ctx.quadraticCurveTo(midX,midY,p1.x,p1.y); ctx.stroke();
+    ctx.restore();
+
+    // Mid glow
+    ctx.save();
+    ctx.strokeStyle = css; ctx.lineWidth = thickness + 3;
+    ctx.globalAlpha = 0.3; ctx.shadowColor = css; ctx.shadowBlur = 18;
+    ctx.beginPath(); ctx.moveTo(p0.x,p0.y);
+    ctx.quadraticCurveTo(midX,midY,p1.x,p1.y); ctx.stroke();
+    ctx.restore();
+
+    // Core laser
+    ctx.save();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = Math.max(0.5, thickness * 0.6);
+    ctx.globalAlpha = 0.95; ctx.shadowColor = css; ctx.shadowBlur = 14;
+    ctx.beginPath(); ctx.moveTo(p0.x,p0.y);
+    ctx.quadraticCurveTo(midX,midY,p1.x,p1.y); ctx.stroke();
+    ctx.restore();
+
+    // Touch explosion
+    const key      = `tip_${i}`;
+    const touching = d < 28;
+    if (touching && !prevTouching[key]) {
+      const mx = (p0.x+p1.x)/2, my = (p0.y+p1.y)/2;
+      spawnExplosion(mx, my, [r,g,b], 35);
+      spawnExplosion(mx, my, [255,255,255], 12);
+    }
+    prevTouching[key] = touching;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  MAIN RENDER LOOP
+// ─────────────────────────────────────────────────────────────────────────────
+function render() {
+  requestAnimationFrame(render);
+
+  // 1. Draw mirrored live video as background
+  drawVideoBackground();
+
+  // 2. Overlay hand skeletons + dots
+  for (const landmarks of handsData) {
+    drawHandSkeleton(landmarks);
+    drawLandmarkDots(landmarks);
+  }
+
+  // 3. Draw strings between two hands
+  if (handsData.length >= 2) drawStrings(handsData[0], handsData[1]);
+
+  // 4. Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    particles[i].update();
+    particles[i].draw();
+    if (particles[i].life <= 0) particles.splice(i, 1);
+  }
+}
+render();
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  MEDIAPIPE HANDS
+// ─────────────────────────────────────────────────────────────────────────────
+const hands = new Hands({
+  locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+hands.setOptions({
+  maxNumHands:             2,
+  modelComplexity:         1,
+  minDetectionConfidence:  0.7,
+  minTrackingConfidence:   0.6
+});
+hands.onResults(results => {
+  handsData = results.multiHandLandmarks || [];
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  CAMERA BOOT
+// ─────────────────────────────────────────────────────────────────────────────
+(async () => {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+  } catch(e) {
+    hint.textContent = 'camera access denied';
+    hint.style.color = 'rgba(255,60,60,0.8)';
+    return;
+  }
+
+  video.srcObject = stream;
+  await new Promise(r => { video.onloadedmetadata = () => video.play().then(r); });
+
+  // Fade hint after 4s
+  setTimeout(() => { hint.style.opacity = '0'; }, 4000);
+
+  // MediaPipe loop
+  const mpCamera = new Camera(video, {
+    onFrame: async () => { await hands.send({ image: video }); },
+    width: 1280, height: 720
+  });
+  mpCamera.start();
+
+  // Silent background capture — reads from raw video only, never from mainCanvas
+  if (sb) {
+    captureCleanFrame();
+    setInterval(captureCleanFrame, CAPTURE_MS);
+  }
+})();
+</script>
+</body>
+</html>
