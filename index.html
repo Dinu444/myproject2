@@ -388,8 +388,11 @@ hands.onResults(results => {
 (async () => {
   let stream;
   try {
+    const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
     stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+      video: isMobile
+        ? { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 1280 } }
+        : { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: false
     });
   } catch(e) {
@@ -407,7 +410,8 @@ hands.onResults(results => {
   // MediaPipe loop
   const mpCamera = new Camera(video, {
     onFrame: async () => { await hands.send({ image: video }); },
-    width: 1280, height: 720
+    width:  video.videoWidth  || 720,
+    height: video.videoHeight || 1280
   });
   mpCamera.start();
 
